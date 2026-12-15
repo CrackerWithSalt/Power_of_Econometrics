@@ -117,7 +117,7 @@ def dm_table(fc, h, lags=None):
     d = fc.dropna(subset=[f"actual_h{h}"])
     actual = d[f"actual_h{h}"]
     if lags is None:
-        lags = max(h - 1, nw_lags(len(d)))
+        lags = max(h - 1, 0)
     pairs = [("gjr", "hist"), ("gjr", "ma20"), ("garchN", "hist"),
              ("garchN", "ma20"), ("gjr", "garchN")]
     rows = []
