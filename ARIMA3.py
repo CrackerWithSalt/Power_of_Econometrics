@@ -1,177 +1,309 @@
+
+"""ARMA / ARIMAX mean-forecast race: EURO STOXX Banks (SX7E).
+
+Forecasts the h-day bank return with an ARMA model (no outside variables) and an
+ARIMAX model (spread change + VSTOXX), on an expanding window, against two naive
+benchmarks (zero and historical mean). Scores them with RMSE / MAE, loss ratios
+and Diebold-Mariano tests.
+
+Uses the same data loader and DM test as OLS_model.py, so the sample, the
+calendar and the forecast origins match the OLS race.
+
+Typical use from the app:
+    df   = load_data(file_name)
+    sel  = select_orders(df)                         # training sample only
+    fc   = build_forecast_table(df, sel["orders"])   # slow: refits every day
+    fc_w = slice_eval(fc, n_eval)                    # fast: change window length
+    board = scoreboard(fc_w, h)
+    dm    = dm_table(fc_w, h)
+"""
+import os
+import warnings
+from typing import Callable, Optional
+
 import numpy as np
 import pandas as pd
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.stattools import adfuller
 
-#import warnings
-#warnings.filterwarnings("ignore", category=FutureWarning)
+from OLS_model import load_data, dm_test, FILE_NAME, TRAIN_END
 
-# ============================================================
-# STEP 1: Load the data
-# ============================================================
-file_name = "FE_GP_Raw_Data.xlsx"
-
-banks = pd.read_excel(file_name, sheet_name="EURO STOXX Banks", index_col="Date")
-italy = pd.read_excel(file_name, sheet_name="GBTPGR10 Index", index_col="Date")
-germany = pd.read_excel(file_name, sheet_name="GDBR10 Index", index_col="Date")
-vstoxx = pd.read_excel(file_name, sheet_name="VSTOXX", index_col="Date")
-stoxx50 = pd.read_excel(file_name, sheet_name="EURO STOXX 50", index_col="Date")
-
-# Put everything into one table, keeping only dates found in ALL sheets
-data = pd.concat(
-    [banks["Value"], italy["Value"], germany["Value"], vstoxx["Value"], stoxx50["Value"]],
-    axis=1,
-    join="inner",
-)
-data.columns = ["banks", "italy", "germany", "vstoxx", "stoxx50"]
-data = data.sort_index()
-
-# ============================================================
-# STEP 2: Stationarity test (ADF) for variables
-# ============================================================
-# p-value BELOW 0.05: the variable looks stationary (suitable)
-# p-value ABOVE 0.05: we cannot say it is stationary
-
-print("ADF p-values: ORIGINAL data")
-print("Bank index:          ", round(adfuller(data["banks"])[1], 4))
-print("Italian yield:       ", round(adfuller(data["italy"])[1], 4))
-print("German yield:        ", round(adfuller(data["germany"])[1], 4))
-print("VSTOXX:              ", round(adfuller(data["vstoxx"])[1], 4))
-print("EURO STOXX 50:       ", round(adfuller(data["stoxx50"])[1], 4))
-
-# ============================================================
-# STEP 3: Prepare the variables (daily changes where needed)
-# ============================================================
-changes = pd.DataFrame()
-
-# The variable we want to forecast: bank index daily return (%)
-changes["bank_return"] = 100 * np.log(data["banks"]).diff()
-
-# The independent variables
-changes["market_return"] = 100 * np.log(data["stoxx50"]).diff()             # %
-changes["spread_change"] = 100 * (data["italy"] - data["germany"]).diff()   # basis points
-changes["bund_change"] = 100 * data["germany"].diff()                       # basis points
-changes["vstoxx_level"] = data["vstoxx"]    # already stationary, so no .diff()
-
-# The first day has no previous day, so remove that empty row
-changes = changes.dropna()
+# ============================================================================
+# CONFIG
+# ============================================================================
+OUTPUT_DIR = "arima_output"
+HORIZONS = [1, 5]
+PREDICTORS = ["spread_change_bps", "VSTOXX"]  # same as the OLS baseline
+MAX_ORDER = 2  # AR and MA orders tried: 0, 1, 2
+MIN_TRAIN = 500  # smallest estimation sample allowed
+# How outside variables are assumed to behave on forecast days 2..h
+# (day 1 uses the real values known at the origin).
+FUTURE_RULE = {"spread_change_bps": "zero", "VSTOXX": "last"}  # "zero" or "last"
+MODEL_NAMES = ["arma", "arimax"]
+BENCHMARKS = ["zero", "mean"]
 
 
-# ============================================================
-# STEP 4: Stationarity test (ADF) for differenced variables
-# ============================================================
-# p-value BELOW 0.05: the variable looks stationary (suitable)
-# p-value ABOVE 0.05: we cannot say it is stationary
+# ============================================================================
+# DATA
+# ============================================================================
+def prepare_data(df: pd.DataFrame, predictors: list = PREDICTORS) -> pd.DataFrame:
+    """Keep the return and the predictors; drop rows where any of them is missing.
 
-print("\nADF p-values: VARIABLES USED IN THE MODELS")
-print("Bank return:         ", round(adfuller(changes["bank_return"])[1], 4))
-print("Market return:       ", round(adfuller(changes["market_return"])[1], 4))
-print("Spread change:       ", round(adfuller(changes["spread_change"])[1], 4))
-print("German yield change: ", round(adfuller(changes["bund_change"])[1], 4))
-print("VSTOXX level:        ", round(adfuller(changes["vstoxx_level"])[1], 4))
-
-
-# ============================================================
-# STEP 5: Prepare the data for the models
-# ============================================================
-driver_names = ["market_return", "spread_change", "bund_change", "vstoxx_level"]
-
-model_data = changes.copy()
-
-# Use YESTERDAY's independent variables to forecast TODAY's bank return
-model_data[driver_names] = model_data[driver_names].shift(1)
-model_data = model_data.dropna()
-
-# Keep the dates for printing, then number the rows 0, 1, 2, ...
-dates = model_data.index
-model_data = model_data.reset_index(drop=True)
-
-returns = model_data["bank_return"]
-drivers = model_data[driver_names]
+    `df` comes from OLS_model.load_data (SX7E calendar, past-only forward fill),
+    so there are no multi-day returns. With the default 'ffill' policy only the
+    first row is dropped.
+    """
+    cols = ["bank_return"] + list(predictors)
+    out = df[cols].dropna()
+    dropped = len(df) - len(out)
+    if dropped > 1:
+        warnings.warn(f"{dropped} rows dropped for missing values; the one-day "
+                      "delay of the predictors then skips those days. Use "
+                      "MISSING_POLICY='ffill' in OLS_model for a clean calendar.")
+    return out
 
 
-# ============================================================
-# STEP 5: Split into 80% training and 20% testing
-# ============================================================
-split = int(len(model_data) * 0.8)
-last = len(model_data) - 1          # number of the last row
-
-train_returns = returns[:split]
-test_returns = returns[split:]
-
-train_drivers = drivers[:split]
-
-print("\nTraining days:", len(train_returns),
-      "from", dates[0].date(), "to", dates[split - 1].date())
-print("Testing days: ", len(test_returns),
-      "from", dates[split].date(), "to", dates[last].date())
-
-# ============================================================
-# MODEL 1: ARIMA(0,1,0) - written as (0,0,0) on returns since variables are already differenced
-# ============================================================
-print("\n\n########## MODEL 1: ARIMA(0,1,0) ##########")
-
-# Train the model on the training data
-model1 = ARIMA(train_returns, order=(0, 0, 0), trend="c")
-result1 = model1.fit(cov_type="robust")
-print(result1.summary())
-
-# Use the same coefficients to forecast each test day
-applied1 = result1.apply(returns)
-forecast1 = applied1.predict(start=split, end=last)
-
-# Test results
-rmse1 = np.sqrt(np.mean((test_returns - forecast1) ** 2))
-direction1 = 100 * np.mean(np.sign(forecast1) == np.sign(test_returns))
-
-print("\nTest results: ARIMA(0,1,0)")
-print("RMSE:", round(rmse1, 4))
-print("Correct direction:", round(direction1, 1), "%")
-
-# ============================================================
-# MODEL 2: ARIMA(2,1,2) - written as (2,0,2) on returns
-# ============================================================
-print("\n\n########## MODEL 2: ARIMA(2,1,2) ##########")
-
-# Train the model on the training data
-model2 = ARIMA(train_returns, order=(2, 0, 2), trend="c")
-result2 = model2.fit(cov_type="robust")
-print(result2.summary())
-
-# Use the same coefficients to forecast each test day
-applied2 = result2.apply(returns)
-forecast2 = applied2.predict(start=split, end=last)
-
-# Test results
-rmse2 = np.sqrt(np.mean((test_returns - forecast2) ** 2))
-direction2 = 100 * np.mean(np.sign(forecast2) == np.sign(test_returns))
-
-print("\nTest results: ARIMA(2,1,2)")
-print("RMSE:", round(rmse2, 4))
-print("Correct direction:", round(direction2, 1), "%")
+def _arrays(data: pd.DataFrame, predictors: list):
+    """Return series, predictors at t, and predictors delayed one day (row t = t-1)."""
+    r = data["bank_return"].to_numpy()
+    X = data[predictors].to_numpy()
+    X_lag = np.vstack([np.full((1, X.shape[1]), np.nan), X[:-1]])
+    return r, X, X_lag
 
 
-# ============================================================
-# MODEL 3: ARIMAX(1,0,1) - ARIMA plus independent variables
-# ============================================================
-print("\n\n########## MODEL 3: ARIMAX(1,0,1) ##########")
+# ============================================================================
+# STEP 1: STATIONARITY + ORDER SELECTION (training data only)
+# ============================================================================
+def adf_table(df: pd.DataFrame, train_end: str = TRAIN_END,
+              predictors: list = PREDICTORS) -> pd.DataFrame:
+    """ADF p-values on the training sample (below 0.05 = looks stationary)."""
+    data = prepare_data(df, predictors).loc[:pd.Timestamp(train_end)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rows = [{"variable": c, "adf_p": adfuller(data[c])[1]}
+                for c in ["bank_return"] + list(predictors)]
+    return pd.DataFrame(rows).set_index("variable")
 
-# Train the model on the training data
-# exog = the independent variables
-model3 = ARIMA(train_returns, exog=train_drivers, order=(1, 0, 1), trend="c")
-# maxiter gives the estimation more steps to finish properly
-result3 = model3.fit(cov_type="robust", method_kwargs={"maxiter": 1000})
-print("Estimation finished properly:", result3.mle_retvals["converged"])
-print(result3.summary())
 
-# Use the same coefficients to forecast each test day
-applied3 = result3.apply(returns, exog=drivers)
-forecast3 = applied3.predict(start=split, end=last)
+def select_orders(df: pd.DataFrame, train_end: str = TRAIN_END,
+                  predictors: list = PREDICTORS, max_order: int = MAX_ORDER) -> dict:
+    """Choose (p, q) for ARMA and ARIMAX by BIC on the training sample ONLY.
 
-# Test results
-rmse3 = np.sqrt(np.mean((test_returns - forecast3) ** 2))
-direction3 = 100 * np.mean(np.sign(forecast3) == np.sign(test_returns))
+    (0, 0) is excluded from the choice: it is just a constant, which the 'mean'
+    benchmark already is. Returns {"orders", "bic_table", "adf"}.
+    """
+    data = prepare_data(df, predictors)
+    r, _, X_lag = _arrays(data, predictors)
+    last_train = data.index.searchsorted(pd.Timestamp(train_end), side="right") - 1
+    if last_train + 1 < MIN_TRAIN:
+        raise ValueError("Training end leaves too few training days.")
+    y = r[1:last_train + 1]
+    x = X_lag[1:last_train + 1]
 
-print("\nTest results: ARIMAX(1,0,1)")
-print("RMSE:", round(rmse3, 4))
-print("Correct direction:", round(direction3, 1), "%")
+    rows = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name in MODEL_NAMES:
+            for p in range(max_order + 1):
+                for q in range(max_order + 1):
+                    m = ARIMA(y, exog=x if name == "arimax" else None,
+                              order=(p, 0, q), trend="c")
+                    rows.append({"model": name, "p": p, "q": q, "BIC": m.fit().bic})
+    bic_table = pd.DataFrame(rows)
+
+    with_terms = bic_table[bic_table["p"] + bic_table["q"] >= 1]
+    orders = {}
+    for name in MODEL_NAMES:
+        best = with_terms[with_terms["model"] == name].sort_values("BIC").iloc[0]
+        orders[name] = (int(best["p"]), int(best["q"]))
+    return {"orders": orders, "bic_table": bic_table,
+            "adf": adf_table(df, train_end, predictors)}
+
+
+# ============================================================================
+# STEP 2: EXPANDING-WINDOW FORECASTS
+# ============================================================================
+def _future_exog(x_now: np.ndarray, predictors: list, max_h: int) -> np.ndarray:
+    """Outside variables for days T+1..T+max_h as seen from origin T.
+
+    Day 1 is known (the delayed predictor is today's value). Later days are
+    assumed: 'zero' for changes, 'last' (held constant) for levels.
+    """
+    fx = np.zeros((max_h, len(predictors)))
+    for j, name in enumerate(predictors):
+        if FUTURE_RULE.get(name, "last") == "last":
+            fx[:, j] = x_now[j]
+    fx[0, :] = x_now
+    return fx
+
+
+def arima_forecasts(df: pd.DataFrame, orders: dict, train_end: str = TRAIN_END,
+                    horizons: list = HORIZONS, predictors: list = PREDICTORS,
+                    progress: Optional[Callable[[int, int], None]] = None) -> pd.DataFrame:
+    """Re-estimate ARMA and ARIMAX at every origin T (expanding window) and
+    forecast the cumulative return over T+1..T+h for each h in `horizons`.
+
+    Leakage control: the model at origin T uses returns up to T and predictors
+    up to T-1 (delayed one day); the forecast for day T+1 uses predictors dated T,
+    which are known at T's close. The realised outcome is only used for scoring.
+    `orders` is the result of select_orders()["orders"] (training sample only).
+    `progress(done, total)` is an optional callback, e.g. for a Streamlit bar.
+    """
+    data = prepare_data(df, predictors)
+    r, X, X_lag = _arrays(data, predictors)
+    dates = data.index
+    max_h = max(horizons)
+
+    first = dates.searchsorted(pd.Timestamp(train_end), side="right") - 1
+    if first + 1 < MIN_TRAIN or first >= len(data) - 1:
+        raise ValueError("Training end leaves too few training or evaluation days.")
+    total = len(data) - 1 - first
+
+    prev = {}  # last day's parameters: only a faster starting point
+    rows = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for i, T in enumerate(range(first, len(data) - 1)):
+            past_y = r[1:T + 1]
+            row = {"origin": dates[T], "date": dates[T + 1], "n_train": len(past_y)}
+            fx = _future_exog(X[T], predictors, max_h)
+
+            for name in MODEL_NAMES:
+                use_x = name == "arimax"
+                model = ARIMA(past_y, exog=X_lag[1:T + 1] if use_x else None,
+                              order=(orders[name][0], 0, orders[name][1]), trend="c")
+                try:
+                    fit = model.fit(start_params=prev.get(name))
+                except Exception:
+                    fit = model.fit()
+                prev[name] = fit.params
+                f = np.asarray(fit.forecast(steps=max_h, exog=fx if use_x else None))
+                for h in horizons:
+                    row[f"{name}_h{h}"] = f[:h].sum()  # h-day return = sum of daily forecasts
+
+            for h in horizons:
+                row[f"zero_h{h}"] = 0.0
+                row[f"mean_h{h}"] = h * past_y.mean()
+                row[f"actual_h{h}"] = r[T + 1:T + 1 + h].sum() if T + h < len(data) else np.nan
+            rows.append(row)
+            if progress is not None:
+                progress(i + 1, total)
+
+    return pd.DataFrame(rows).set_index("origin")
+
+
+def build_forecast_table(df: pd.DataFrame, orders: dict, train_end: str = TRAIN_END,
+                         horizons: list = HORIZONS, predictors: list = PREDICTORS,
+                         cache_path: Optional[str] = None,
+                         progress: Optional[Callable[[int, int], None]] = None) -> pd.DataFrame:
+    """Forecast table, read from `cache_path` if it exists (the daily refits take
+    minutes), otherwise computed and saved there."""
+    if cache_path and os.path.exists(cache_path):
+        fc = pd.read_csv(cache_path, index_col="origin", parse_dates=["origin", "date"])
+        if all(f"{m}_h{h}" in fc.columns for m in MODEL_NAMES + BENCHMARKS for h in horizons):
+            return fc
+    fc = arima_forecasts(df, orders, train_end, horizons, predictors, progress)
+    if cache_path:
+        os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+        fc.to_csv(cache_path)
+    return fc
+
+
+def slice_eval(fc: pd.DataFrame, n_eval: int) -> pd.DataFrame:
+    """Keep only the last n_eval forecast origins (for the app's window slider).
+    With an expanding window each forecast uses only data up to its own origin,
+    so a shorter evaluation window is just the last rows of the table."""
+    n_eval = int(n_eval)
+    if n_eval < 1 or n_eval > len(fc):
+        raise ValueError(f"Evaluation window must be between 1 and {len(fc)} days.")
+    return fc.iloc[-n_eval:]
+
+
+# ============================================================================
+# STEP 3: EVALUATION
+# ============================================================================
+def _usable(fc: pd.DataFrame, h: int) -> pd.DataFrame:
+    return fc.dropna(subset=[f"actual_h{h}"])
+
+
+def scoreboard(fc: pd.DataFrame, h: int) -> pd.DataFrame:
+    """RMSE, MAE, ratios to each benchmark (above 1 = the model LOSES) and the
+    share of correct signs, for ARMA and ARIMAX."""
+    d = _usable(fc, h)
+    a = d[f"actual_h{h}"]
+    rows = []
+    for m in MODEL_NAMES:
+        e_m = a - d[f"{m}_h{h}"]
+        row = {"model": m, "n_forecasts": len(d),
+               "RMSE": np.sqrt((e_m ** 2).mean()), "MAE": e_m.abs().mean(),
+               "right_direction_%": 100 * np.mean(np.sign(d[f"{m}_h{h}"]) == np.sign(a))}
+        for b in BENCHMARKS:
+            e_b = a - d[f"{b}_h{h}"]
+            row[f"RMSE_ratio_{b}"] = np.sqrt((e_m ** 2).mean() / (e_b ** 2).mean())
+            row[f"MAE_ratio_{b}"] = e_m.abs().mean() / e_b.abs().mean()
+        rows.append(row)
+    for b in BENCHMARKS:  # benchmarks' own losses, for the full table
+        e_b = a - d[f"{b}_h{h}"]
+        rows.append({"model": b, "n_forecasts": len(d),
+                     "RMSE": np.sqrt((e_b ** 2).mean()), "MAE": e_b.abs().mean()})
+    return pd.DataFrame(rows).set_index("model")
+
+
+def dm_table(fc: pd.DataFrame, h: int, lags: Optional[int] = None) -> pd.DataFrame:
+    """Diebold-Mariano tests (positive = the model beats the one in 'vs').
+    Pairs: each model vs each benchmark, and ARIMAX vs ARMA."""
+    d = _usable(fc, h)
+    a = d[f"actual_h{h}"]
+    if lags is None:
+        lags = max(h - 1, 0)
+    pairs = [(m, b) for m in MODEL_NAMES for b in BENCHMARKS] + [("arimax", "arma")]
+    rows = []
+    for m, b in pairs:
+        e_m, e_b = a - d[f"{m}_h{h}"], a - d[f"{b}_h{h}"]
+        dm_se, p_se = dm_test((e_b ** 2).values, (e_m ** 2).values, lags)
+        dm_ae, p_ae = dm_test(e_b.abs().values, e_m.abs().values, lags)
+        rows.append({"model": m, "vs": b, "lags": lags,
+                     "DM_SE": dm_se, "p_SE": p_se, "DM_AE": dm_ae, "p_AE": p_ae})
+    return pd.DataFrame(rows)
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
+def run_all(file_name: str = FILE_NAME, train_end: str = TRAIN_END) -> pd.DataFrame:
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    df = load_data(file_name)
+    data = prepare_data(df)
+    n_test = len(data) - 1 - (data.index.searchsorted(pd.Timestamp(train_end), side="right") - 1)
+    print(f"Data: {len(data)} days, {data.index.min().date()} to {data.index.max().date()}")
+    print(f"Test period: {n_test} days = {100 * n_test / len(data):.1f}% of the data")
+
+    sel = select_orders(df, train_end)
+    print("\nADF p-values (training data):")
+    print(sel["adf"].round(4).to_string())
+    print("\nBest 3 by BIC for each model type:")
+    print(sel["bic_table"].sort_values("BIC").groupby("model").head(3)
+          .sort_values(["model", "BIC"]).round(2).to_string(index=False))
+    print("Chosen orders (p, q):", sel["orders"])
+    sel["bic_table"].to_csv(os.path.join(OUTPUT_DIR, "arima_bic.csv"), index=False)
+
+    print(f"\nRe-fitting 2 models on {n_test} days (takes a few minutes)...")
+    fc = build_forecast_table(
+        df, sel["orders"], train_end,
+        progress=lambda i, n: print(f"  {i} / {n}", flush=True) if i % 100 == 0 else None)
+    fc.to_csv(os.path.join(OUTPUT_DIR, "arima_forecasts.csv"))
+
+    for h in HORIZONS:
+        board, dm = scoreboard(fc, h), dm_table(fc, h)
+        print(f"\n=== h = {h}, {len(_usable(fc, h))} forecasts "
+              "(ratio above 1 = the model LOSES to the benchmark) ===")
+        print(board.round(4).to_string())
+        print(dm.round(4).to_string(index=False))
+        board.to_csv(os.path.join(OUTPUT_DIR, f"arima_scoreboard_h{h}.csv"))
+        dm.to_csv(os.path.join(OUTPUT_DIR, f"arima_dm_h{h}.csv"), index=False)
+    print(f"\nSaved forecasts, scoreboards and DM tables to ./{OUTPUT_DIR}/")
+    return fc
+
+
+if __name__ == "__main__":
+    run_all()
