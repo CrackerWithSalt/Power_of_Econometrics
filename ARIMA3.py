@@ -12,6 +12,7 @@ calendar and the forecast origins match the OLS race.
 Typical use from the app:
     df   = load_data(file_name)
     sel  = select_orders(df)                         # training sample only
+    ins  = insample_fit(df, sel["orders"])           # estimates + residual diagnostics
     fc   = build_forecast_table(df, sel["orders"])   # slow: refits every day
     fc_w = slice_eval(fc, n_eval)                    # fast: change window length
     board = scoreboard(fc_w, h)
@@ -23,6 +24,8 @@ from typing import Callable, Optional
 
 import numpy as np
 import pandas as pd
+from scipy import stats
+from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.stattools import adfuller
 
@@ -120,6 +123,53 @@ def select_orders(df: pd.DataFrame, train_end: str = TRAIN_END,
         orders[name] = (int(best["p"]), int(best["q"]))
     return {"orders": orders, "bic_table": bic_table,
             "adf": adf_table(df, train_end, predictors)}
+
+
+def insample_fit(df: pd.DataFrame, orders: dict, train_end: str = TRAIN_END,
+                 predictors: list = PREDICTORS) -> dict:
+    """Fit the chosen ARMA and ARIMAX orders on the training sample ONLY and
+    return their estimation output and residual diagnostics (report section 3.2).
+
+    coef:        coefficient, standard error, z and p-value of every parameter
+                 (maximum-likelihood standard errors, which assume constant variance)
+    diagnostics: Ljung-Box(10) on the residuals (autocorrelation left?) and on the
+                 squared residuals, ARCH-LM(5) (volatility clustering?) and
+                 Jarque-Bera with skewness and kurtosis (normal shocks?), plus
+                 n, log-likelihood, AIC and BIC.
+    Nothing here is used by the forecasts: those re-estimate at every origin.
+    """
+    data = prepare_data(df, predictors)
+    r, _, X_lag = _arrays(data, predictors)
+    last_train = data.index.searchsorted(pd.Timestamp(train_end), side="right") - 1
+    y = r[1:last_train + 1]
+    x = X_lag[1:last_train + 1]
+    names_x = {f"x{i + 1}": p for i, p in enumerate(predictors)}
+
+    coef_rows, diag_rows = [], []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name in MODEL_NAMES:
+            p, q = orders[name]
+            fit = ARIMA(y, exog=x if name == "arimax" else None,
+                        order=(p, 0, q), trend="c").fit()
+            for par, c, se, z, pv in zip(fit.model.param_names, fit.params, fit.bse,
+                                         fit.tvalues, fit.pvalues):
+                coef_rows.append({"model": name, "order": f"({p},{q})",
+                                  "parameter": names_x.get(par, par),
+                                  "coef": c, "se": se, "z": z, "p_value": pv})
+            e = np.asarray(fit.resid)
+            lb = acorr_ljungbox(e, lags=[10])
+            lb2 = acorr_ljungbox(e ** 2, lags=[10])
+            lm, lm_p, _, _ = het_arch(e, nlags=5)
+            jb, jb_p = stats.jarque_bera(e)
+            diag_rows.append({"model": name, "order": f"({p},{q})", "n": len(y),
+                              "logL": fit.llf, "AIC": fit.aic, "BIC": fit.bic,
+                              "LB10": lb["lb_stat"].iloc[0], "LB10_p": lb["lb_pvalue"].iloc[0],
+                              "LB10_sq": lb2["lb_stat"].iloc[0], "LB10_sq_p": lb2["lb_pvalue"].iloc[0],
+                              "ARCH_LM5": lm, "ARCH_LM5_p": lm_p, "JB": jb, "JB_p": jb_p,
+                              "skew": stats.skew(e), "kurtosis": stats.kurtosis(e, fisher=False)})
+    return {"coef": pd.DataFrame(coef_rows),
+            "diagnostics": pd.DataFrame(diag_rows).set_index("model")}
 
 
 # ============================================================================
@@ -295,6 +345,15 @@ def run_all(file_name: str = FILE_NAME, train_end: str = TRAIN_END,
           .sort_values(["model", "BIC"]).round(2).to_string(index=False))
     print("Chosen orders (p, q):", sel["orders"])
     sel["bic_table"].to_csv(os.path.join(output_dir, "arima_bic.csv"), index=False)
+
+    ins = insample_fit(df, sel["orders"], train_end)
+    print("\nChosen orders, training-sample estimates:")
+    print(ins["coef"].round(4).to_string(index=False))
+    print("\nResidual diagnostics (p below 0.05 = problem detected):")
+    print(ins["diagnostics"][["order", "LB10_p", "LB10_sq_p", "ARCH_LM5_p", "JB_p",
+                              "skew", "kurtosis"]].to_string(float_format=lambda v: f"{v:.3g}"))
+    ins["coef"].to_csv(os.path.join(output_dir, "arima_insample.csv"), index=False)
+    ins["diagnostics"].to_csv(os.path.join(output_dir, "arima_diagnostics.csv"))
 
     print(f"\nRe-fitting 2 models on {n_test} {cfg['units']} (takes a few minutes)...")
     fc = build_forecast_table(

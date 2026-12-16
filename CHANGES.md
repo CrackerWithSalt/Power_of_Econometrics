@@ -141,6 +141,21 @@ Each item names the requirement it addresses (section of the brief) and the file
 * A last section explains the scoring in simple terms (RMSE/MAE, QLIKE, loss ratios,
   Diebold-Mariano, Mincer-Zarnowitz).
 
+## 16. Estimation output and residual diagnostics for every model (report section 3)
+* The report template (section 3) asks for estimation output and diagnostics (residual
+  autocorrelation, ARCH effects, normality) for the final specifications. ARMA / ARIMAX had
+  only the BIC table, and no model had a formal normality test.
+* `ARIMA3.py`: new `insample_fit()` fits the chosen orders on the training sample only and
+  saves two new files (daily and weekly folders):
+  * `arima_insample.csv`: coefficient, standard error, z and p-value of every parameter.
+  * `arima_diagnostics.csv`: n, logL, AIC, BIC, Ljung-Box(10) on the residuals and on the
+    squared residuals, ARCH-LM(5), Jarque-Bera with skewness and kurtosis.
+* `OLS_model.py`: Jarque-Bera, skewness and kurtosis of the residuals added to the printout
+  and to `ols_insample.csv` (columns `JB`, `JB_p`, `resid_skew`, `resid_kurt`).
+* `garch_insample.py`: Jarque-Bera and skewness of the standardised residuals added to
+  `garch_insample_diagnostics.csv` (`JB_z`, `JB_z_p`, `skew_z`).
+* Training-sample only: no forecast, scoreboard or test result changes.
+
 ## Not changed
 * `garch_build.ipynb` (development record) still uses the old QLIKE form and lag rule.
 * No ARIMA-GARCH model and no model confidence set (optional in the brief).

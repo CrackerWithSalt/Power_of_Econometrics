@@ -454,7 +454,7 @@ with tab_models:
     st.markdown("### 🏁 Mean race: predicting the return")
     with st.expander("OLS regression (with outside information)", expanded=True):
         st.markdown(
-            "**In simple terms:** draws the best straight-line relationship between past "
+            "Draws the best straight-line relationship between past "
             "market conditions and the next return, then uses today's conditions to predict "
             "tomorrow. Here the conditions are the change in the Italy-Germany bond spread "
             "(a measure of euro-area stress) and the VSTOXX (a measure of market fear).")
@@ -466,7 +466,7 @@ with tab_models:
                     "(expanding window)")
     with st.expander(f"ARMA({p_arma},{q_arma}): the return's own past only"):
         st.markdown(
-            "**In simple terms:** predicts the next return from the bank index's own recent "
+            "Predicts the next return from the bank index's own recent "
             "returns and its own recent forecast errors, with no outside information. If "
             "returns tend to continue or reverse a little, this model picks it up.")
         st.latex(r"r_t = c + \sum_{i=1}^{p}\phi_i r_{t-i} + \sum_{j=1}^{q}\theta_j\varepsilon_{t-j}"
@@ -479,7 +479,7 @@ with tab_models:
                     "- The h-period forecast is the sum of the 1, 2, ..., h-step forecasts")
     with st.expander(f"ARIMAX({p_x},{q_x}): own past + outside information"):
         st.markdown(
-            "**In simple terms:** the ARMA model plus the same two outside indicators as the "
+            "The ARMA model plus the same two outside indicators as the "
             "OLS model. It combines both ideas: the return's own momentum and market stress.")
         st.latex(r"r_t = c + \sum_{i=1}^{p}\phi_i r_{t-i} + \sum_{j=1}^{q}\theta_j\varepsilon_{t-j}"
                  r" + b_1\,\Delta\text{spread}_{t-1} + b_2\,\text{VSTOXX}_{t-1} + \varepsilon_t")
@@ -489,7 +489,7 @@ with tab_models:
                     "to be 0 and the VSTOXX to stay at its last value")
     with st.expander("Benchmarks: zero and historical mean"):
         st.markdown(
-            "**In simple terms:** two naive guesses that every model must beat to be useful.\n"
+            "Two naive guesses that every model must beat to be useful.\n"
             "- **Zero:** always predicts a return of 0%.\n"
             "- **Historical mean:** always predicts the average return so far "
             "(times h for an h-period return).")
@@ -497,7 +497,7 @@ with tab_models:
     st.markdown("### 🌪️ Volatility race: predicting the size of the moves")
     with st.expander("GARCH(1,1) with normal errors", expanded=True):
         st.markdown(
-            "**In simple terms:** markets have calm spells and stormy spells. GARCH predicts "
+            "Markets have calm spells and stormy spells. GARCH predicts "
             "tomorrow's variance (the expected size of the squared move) from a long-run level, "
             "yesterday's surprise and yesterday's variance, so a big move today means more "
             "big moves are expected soon, slowly fading back to normal.")
@@ -507,7 +507,7 @@ with tab_models:
                     "- The h-period forecast is the sum of the 1, 2, ..., h-step variance forecasts")
     with st.expander("GJR-GARCH(1,1) with Student-t errors (the main model)"):
         st.markdown(
-            "**In simple terms:** GARCH with two improvements. (1) *Bad news counts more:* a fall "
+            "GARCH with two improvements. (1) *Bad news counts more:* a fall "
             "raises future volatility more than a rise of the same size (the 'leverage effect'). "
             "(2) *Fat tails:* extreme days happen more often than a normal distribution allows, "
             "so the shocks follow a Student-t distribution.")
@@ -519,7 +519,7 @@ with tab_models:
                     "it wins on both the daily and the weekly training data")
     with st.expander(f"Benchmarks: historical average and {MA_NAME}"):
         st.markdown(
-            "**In simple terms:** two naive guesses of the size of the moves.\n"
+            "Two naive guesses of the size of the moves.\n"
             "- **Historical average:** the average squared return of the whole past.\n"
             f"- **{MA_NAME.capitalize()}:** the average squared return of the last "
             f"{cfg['ma_window']} {units}, so it follows recent calm or stormy spells.")

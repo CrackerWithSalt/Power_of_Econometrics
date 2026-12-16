@@ -118,7 +118,7 @@ lowest AIC and BIC there. All settings live in `FREQS` in `OLS_model.py`.
 | `reproduce.py` | Runs every module below and saves all outputs |
 | `OLS_model.py` | Data loader (calendar, holidays, missing values, daily or weekly), frequency settings (`FREQS`), OLS forecasts |
 | `forecast_tests.py` | DM test, HAC lags, QLIKE, Mincer-Zarnowitz, verdicts |
-| `ARIMA3.py` | ARMA / ARIMAX order selection and forecasts |
+| `ARIMA3.py` | ARMA / ARIMAX order selection (BIC), training-sample estimates and residual diagnostics, forecasts |
 | `mean_race.py` | OLS + ARMA + ARIMAX scored together against the same benchmarks |
 | `garch_insample.py` | GARCH model choice and diagnostics on the training sample |
 | `GARCH_model.py` | GARCH forecasts, scoreboards, DM tests, plots |

@@ -1,7 +1,8 @@
 """GARCH in-sample work on the TRAINING sample only (report section 3).
 
 Descriptive statistics, ARCH-LM test, four candidate models compared by
-logL / AIC / BIC, an LR test for the leverage term, residual diagnostics,
+logL / AIC / BIC, an LR test for the leverage term, residual diagnostics
+(Ljung-Box, ARCH-LM, Jarque-Bera normality),
 persistence and half-life, and the conditional-volatility plot.
 The code is the same as cells 3-12 of garch_build.ipynb, wrapped in functions.
 """
@@ -70,6 +71,10 @@ def diagnostics(results, per_year=252):
         rows[name] = {"LB10_z": lb_z["lb_stat"].iloc[0], "LB10_z_p": lb_z["lb_pvalue"].iloc[0],
                       "LB10_z2": lb_z2["lb_stat"].iloc[0], "LB10_z2_p": lb_z2["lb_pvalue"].iloc[0],
                       "LM5_z": lm_stat, "LM5_z_p": lm_p, "kurt_z": z.kurt() + 3,
+                      # Jarque-Bera: are the standardised residuals normal? (GARCH-N assumes
+                      # so; for the t models a rejection is expected and is why t is used)
+                      "JB_z": stats.jarque_bera(z)[0], "JB_z_p": stats.jarque_bera(z)[1],
+                      "skew_z": z.skew(),
                       "persistence": pers, "half_life_days": np.log(0.5) / np.log(pers),
                       "LR_vol_ann_%": np.sqrt(p["omega"] / (1 - pers) * per_year)}
     return pd.DataFrame(rows).T

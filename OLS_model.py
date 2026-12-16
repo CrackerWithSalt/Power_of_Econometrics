@@ -268,10 +268,13 @@ def fit_training_sample(df: pd.DataFrame, predictors: list[str], horizon: int = 
     table = pd.DataFrame({"coef": beta, "HAC_se": se, "t": t, "p_value": p}, index=names)
     lb_q, lb_p = ljung_box(resid)
     lm, lm_p = arch_lm(resid)
+    jb, jb_p = stats.jarque_bera(resid)  # normality: skewness 0 and kurtosis 3
+    out = {"table": table, "r2": r2, "adj_r2": adj, "n": n,
+           "ljung_box_p": lb_p, "arch_lm_p": lm_p, "jb": jb, "jb_p": jb_p,
+           "skew": stats.skew(resid), "kurt": stats.kurtosis(resid, fisher=False)}
 
     if not verbose:
-        return {"table": table, "r2": r2, "adj_r2": adj, "n": n,
-                "ljung_box_p": lb_p, "arch_lm_p": lm_p}
+        return out
     print(f"\n--- Training-sample OLS  (horizon={horizon}, n={n}, "
           f"{train.index.min().date()} to {train.index.max().date()}) ---")
     print(table.round(4).to_string())
@@ -283,8 +286,9 @@ def fit_training_sample(df: pd.DataFrame, predictors: list[str], horizon: int = 
           + ("  <- autocorrelation" if lb_p < 0.05 else ""))
     print(f"ARCH-LM(5) on residuals:   LM={lm:.2f}, p={lm_p:.4f}"
           + ("  <- volatility clustering (why GARCH exists)" if lm_p < 0.05 else ""))
-    return {"table": table, "r2": r2, "adj_r2": adj, "n": n,
-            "ljung_box_p": lb_p, "arch_lm_p": lm_p}
+    print(f"Jarque-Bera on residuals:  JB={jb:.1f}, p={jb_p:.4f}, skewness={out['skew']:.2f}, "
+          f"kurtosis={out['kurt']:.1f}" + ("  <- not normal (fat tails)" if jb_p < 0.05 else ""))
+    return out
 
 
 # ============================================================================
@@ -431,7 +435,9 @@ def run_all(file_name: str = FILE_NAME, freq: str = FREQ) -> tuple[pd.DataFrame,
         for h in cfg["horizons"]:
             fit = fit_training_sample(df, preds, horizon=h)
             tab = fit["table"].assign(spec=spec, horizon=h, R2=fit["r2"], adj_R2=fit["adj_r2"],
-                                      n=fit["n"], LB10_p=fit["ljung_box_p"], ARCH_LM5_p=fit["arch_lm_p"])
+                                      n=fit["n"], LB10_p=fit["ljung_box_p"], ARCH_LM5_p=fit["arch_lm_p"],
+                                      JB=fit["jb"], JB_p=fit["jb_p"], resid_skew=fit["skew"],
+                                      resid_kurt=fit["kurt"])
             insample.append(tab.rename_axis("variable").reset_index())
             fc = ols_forecasts(df, preds, horizon=h)
             fc.insert(0, "spec", spec)
