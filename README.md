@@ -114,10 +114,10 @@ lowest AIC and BIC there. All settings live in `FREQS` in `OLS_model.py`.
 
 | File | What it does |
 |---|---|
-| `app.py` | Streamlit app: overview and data, mean race, volatility race, summary, models explained. Every tab follows the sidebar (frequency, horizon, window, DM lags) |
+| `app.py` | Streamlit app: overview and data, mean race, volatility race, summary, models explained. Every tab follows the sidebar (frequency, horizon, window, DM lags: automatic or manual) |
 | `reproduce.py` | Runs every module below and saves all outputs |
 | `OLS_model.py` | Data loader (calendar, holidays, missing values, daily or weekly), frequency settings (`FREQS`), OLS forecasts |
-| `forecast_tests.py` | DM test, HAC lags, QLIKE, Mincer-Zarnowitz, verdicts |
+| `forecast_tests.py` | DM test, HAC lags, serial-correlation test of the DM loss differentials, QLIKE, Mincer-Zarnowitz, verdicts |
 | `ARIMA3.py` | ARMA / ARIMAX order selection (BIC), training-sample estimates and residual diagnostics, forecasts |
 | `mean_race.py` | OLS + ARMA + ARIMAX scored together against the same benchmarks |
 | `garch_insample.py` | GARCH model choice and diagnostics on the training sample |

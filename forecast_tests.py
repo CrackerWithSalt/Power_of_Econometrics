@@ -5,11 +5,15 @@
     dm_lags        default number of HAC lags for the DM test
     qlike          QLIKE loss for variance forecasts (normalised, >= 0)
     mz_test        Mincer-Zarnowitz regression (forecast unbiasedness)
+    serial_corr_test  Ljung-Box test for serial correlation in a DM loss
+                   differential (tells whether the DM test needs HAC lags)
     pt_test        Pesaran-Timmermann test of directional accuracy
                    (kept for later; NOT used anywhere at the moment)
 
 numpy / scipy only.
 """
+from typing import Optional
+
 import numpy as np
 from scipy import stats
 
@@ -152,6 +156,44 @@ def pt_test(actual, forecast):
         return hit, np.nan, np.nan
     stat = (hit - p_star) / np.sqrt(v_hit - v_star)
     return hit, stat, stats.norm.sf(stat)
+
+
+def lb_lags(n: int) -> int:
+    """Ljung-Box lags for a loss-differential series: 10, fewer for short samples."""
+    return int(max(1, min(10, n // 5)))
+
+
+def serial_corr_test(d, lags: Optional[int] = None) -> dict:
+    """Is the DM loss differential d_t serially correlated?
+
+    Ljung-Box Q = n(n+2) sum_k rho_k^2 / (n-k) over k = 1..lags, chi2(lags) under
+    H0: no autocorrelation. A rejection means the DM test needs HAC lags: with
+    0 lags its variance (and so its p-value) ignores the correlation.
+    Returns n, lag-1 autocorrelation, lags, Q and p-value.
+    """
+    d = np.asarray(d, dtype=float)
+    d = d[~np.isnan(d)]
+    n = len(d)
+    if lags is None:
+        lags = lb_lags(n)
+    x = d - d.mean()
+    denom = (x ** 2).sum()
+    rho = np.array([(x[k:] * x[:-k]).sum() / denom for k in range(1, lags + 1)])
+    q = n * (n + 2) * np.sum(rho ** 2 / (n - np.arange(1, lags + 1)))
+    return {"n": n, "lag1_autocorr": rho[0], "LB_lags": lags, "LB_Q": q,
+            "LB_p": stats.chi2.sf(q, lags)}
+
+
+def serial_corr_table(pairs_losses) -> "pd.DataFrame":
+    """Ljung-Box test for every DM comparison.
+    `pairs_losses`: iterable of (model, vs, loss_name, loss_bench, loss_model)."""
+    import pandas as pd
+    rows = []
+    for m, b, loss, lb, lm in pairs_losses:
+        res = serial_corr_test(np.asarray(lb) - np.asarray(lm))
+        rows.append({"model": m, "vs": b, "loss": loss, **res,
+                     "serially_correlated_5%": res["LB_p"] < 0.05})
+    return pd.DataFrame(rows)
 
 
 # ============================================================================

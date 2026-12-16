@@ -3,7 +3,8 @@
 Run with:   streamlit run app.py
 
 Every number, table and chart on every tab is recomputed from the sidebar
-settings (data frequency, horizon, evaluation window, DM lags): change one and
+settings (data frequency, horizon, evaluation window, DM lags: automatic or manual):
+change one and
 the whole page updates.
 """
 import os
@@ -138,20 +139,30 @@ n_eval = st.sidebar.slider(f"Evaluation window: last N forecast {units}",
                            min_value=min_eval, max_value=max_eval, value=max_eval, step=1,
                            key=f"n_eval_{freq}",
                            help=f"The brief asks for at least {cfg['min_eval']} {freq} forecasts.")
-lag_input = st.sidebar.number_input("DM test HAC lags (0 = automatic rule)",
-                                    min_value=0, max_value=30, value=0, step=1)
-lags = None if lag_input == 0 else int(lag_input)
-st.sidebar.caption(f"Automatic rule: max(h - 1, Newey-West rule 4(n/100)^(2/9)) = "
-                   f"{dm_lags(n_eval, h)} lags for the current window. DM statistics use the "
-                   "Harvey-Leybourne-Newbold small-sample correction. "
-                   "Every tab uses the same frequency, window, horizon and lags.")
+auto_lags = dm_lags(n_eval, h)
+lag_mode = st.sidebar.radio("DM test HAC lags", ["Automatic", "Manual"], horizontal=True,
+                            key="lag_mode",
+                            help="Number of lags in the Newey-West (HAC) variance of the "
+                                 "Diebold-Mariano and Mincer-Zarnowitz tests.")
+if lag_mode == "Manual":
+    lags = int(st.sidebar.number_input("Number of HAC lags", min_value=0, max_value=30,
+                                       value=auto_lags, step=1, key=f"lag_n_{freq}"))
+    st.sidebar.caption(f"Manual: {lags} lags in every DM and Mincer-Zarnowitz test "
+                       f"(the automatic rule would use {auto_lags}). DM statistics use the "
+                       "Harvey-Leybourne-Newbold small-sample correction.")
+else:
+    lags = None
+    st.sidebar.caption(f"Automatic rule: max(h - 1, Newey-West rule 4(n/100)^(2/9)) = "
+                       f"{auto_lags} lags for the current window. DM statistics use the "
+                       "Harvey-Leybourne-Newbold small-sample correction. "
+                       "Every tab uses the same frequency, window, horizon and lags.")
 with st.sidebar.expander("How does the evaluation window work?"):
     st.markdown(f"The evaluation-window slider keeps the **last N** forecast {units}. The "
                 "training sample (to 30 Dec 2022) and the model choices stay fixed, and every "
                 "forecast still uses only data up to its own date, so shortening the window "
                 "just drops the earliest forecasts from the scoring.")
 
-st.title("🏇 The Forecasting Horserace: European bank stocks")
+st.title("🏦 The Forecasting Horserace: European Banking Sector")
 st.caption(f"EURO STOXX Banks (SX7E), **{freq}** data. Training ends 30 Dec 2022; "
            f"every forecast after that uses only data known at its own date.")
 
@@ -225,6 +236,43 @@ try:
 except ValueError as e:
     st.error(f"Can't score this choice: {e}")
     st.stop()
+
+
+# ---- warning when HAC lags are set to 0 by hand --------------------------------
+# Ljung-Box test on every DM loss differential of the current window (both races).
+# The test results are not shown in the app (they are saved by reproduce.py in
+# *_dm_serialcorr_h*.csv); they only decide whether the pop-up appears.
+@st.cache_data(show_spinner=False)
+def serial_corr_counts(freq, h, n_eval):
+    m = mr.dm_serial_table(gm.slice_eval(get_mean_table(freq), n_eval), h)
+    v = gm.dm_serial_table(gm.slice_eval(get_garch_table(freq), n_eval), h)
+    return (int(m["serially_correlated_5%"].sum()), len(m),
+            int(v["serially_correlated_5%"].sum()), len(v))
+
+
+@st.dialog("Be careful: zero HAC lags")
+def zero_lag_warning(msg):
+    st.markdown(msg)
+    if st.button("OK, I understand"):
+        st.rerun()
+
+
+zero_lags = lag_mode == "Manual" and lags == 0
+if zero_lags:
+    n_m, tot_m, n_v, tot_v = serial_corr_counts(freq, h, n_eval)
+    if n_m + n_v > 0 and st.session_state.get("zero_lag_warned") != (freq, h):
+        st.session_state["zero_lag_warned"] = (freq, h)
+        overlap = (f" With h = {h} the forecast periods also overlap, which creates serial "
+                   "correlation by construction." if h > 1 else "")
+        zero_lag_warning(
+            f"There is **serial correlation in the loss differentials** of the h = {h} "
+            f"forecasts in this window (Ljung-Box test, 5%: {n_m} of {tot_m} mean-race and "
+            f"{n_v} of {tot_v} volatility-race comparisons).{overlap}\n\n"
+            "With 0 HAC lags the Diebold-Mariano test ignores this correlation, so its "
+            "p-values (and the verdicts based on them) can be misleading. "
+            f"The automatic rule would use **{auto_lags} lags**.")
+else:
+    st.session_state["zero_lag_warned"] = None
 
 first_day = vol_w["date"].iloc[0]                 # first forecast target in the window
 last_day = vol_w["date"].iloc[-1]

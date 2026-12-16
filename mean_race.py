@@ -12,7 +12,7 @@ import pandas as pd
 import ARIMA3 as am
 from OLS_model import (load_data, ols_forecasts, freq_cfg, out_dir, SPECS, FILE_NAME,
                        TRAIN_END, FREQ)
-from forecast_tests import dm_test, dm_lags, mz_test, verdict_table
+from forecast_tests import dm_test, dm_lags, mz_test, verdict_table, serial_corr_table
 
 # ============================================================================
 # CONFIG
@@ -90,6 +90,26 @@ def scoreboard(fc, h):
     return board
 
 
+def dm_pairs():
+    """Every model vs every benchmark, and the mean models against each other."""
+    return ([(m, b) for m in MODELS for b in BENCHMARKS]
+            + [("arimax", "arma"), ("arimax", "ols"), ("arma", "ols")])
+
+
+def dm_serial_table(fc, h):
+    """Ljung-Box test on every DM loss differential (squared and absolute error).
+    Rejections mean the DM test needs HAC lags (0 lags would understate the
+    uncertainty). Saved by run_all; the app uses it only to warn about 0 lags."""
+    d = fc.dropna(subset=[f"actual_h{h}"])
+    actual = d[f"actual_h{h}"]
+    items = []
+    for m, b in dm_pairs():
+        e_m, e_b = actual - d[f"{m}_h{h}"], actual - d[f"{b}_h{h}"]
+        items.append((m, b, "SE", e_b ** 2, e_m ** 2))
+        items.append((m, b, "AE", e_b.abs(), e_m.abs()))
+    return serial_corr_table(items)
+
+
 def dm_table(fc, h, lags=None):
     """DM tests (positive = the model beats the one in 'vs').
     Pairs: every model vs every benchmark, and the mean models against each
@@ -100,10 +120,8 @@ def dm_table(fc, h, lags=None):
     actual = d[f"actual_h{h}"]
     if lags is None:
         lags = dm_lags(len(d), h)
-    pairs = ([(m, b) for m in MODELS for b in BENCHMARKS]
-             + [("arimax", "arma"), ("arimax", "ols"), ("arma", "ols")])
     rows = []
-    for m, b in pairs:
+    for m, b in dm_pairs():
         e_m = actual - d[f"{m}_h{h}"]
         e_b = actual - d[f"{b}_h{h}"]
         dm_se, p_se = dm_test((e_b ** 2).values, (e_m ** 2).values, lags, h)
@@ -207,6 +225,10 @@ def run_all(file_name=FILE_NAME, freq=FREQ):
         dm.to_csv(os.path.join(output_dir, f"mean_dm_h{h}.csv"), index=False)
         ver.to_csv(os.path.join(output_dir, f"mean_verdicts_h{h}.csv"), index=False)
         extra.to_csv(os.path.join(output_dir, f"mean_mz_h{h}.csv"))
+        sc = dm_serial_table(fc, h)
+        print(f"Ljung-Box on the DM loss differentials: {int(sc['serially_correlated_5%'].sum())} "
+              f"of {len(sc)} serially correlated at 5%")
+        sc.to_csv(os.path.join(output_dir, f"mean_dm_serialcorr_h{h}.csv"), index=False)
         plot_cum_loss(fc, h).savefig(os.path.join(output_dir, f"fig_mean_cumloss_h{h}.png"), dpi=150)
         plot_forecast_vs_realised(fc, h, freq).savefig(
             os.path.join(output_dir, f"fig_mean_forecast_h{h}.png"), dpi=150)

@@ -156,6 +156,29 @@ Each item names the requirement it addresses (section of the brief) and the file
   `garch_insample_diagnostics.csv` (`JB_z`, `JB_z_p`, `skew_z`).
 * Training-sample only: no forecast, scoreboard or test result changes.
 
+## 17. DM lags: automatic or manual, with a serial-correlation warning
+* App sidebar: **DM test HAC lags** is now a switch, *Automatic* (default: max(h - 1,
+  Newey-West rule), 6 lags for the full daily window) or *Manual* (any number from 0 to 30,
+  starting at the automatic value). Manual 0 lags now really means 0 lags, so the textbook
+  h - 1 rule at h = 1 (Table 12 in the report) can be reproduced in the Summary tab.
+  Before, 0 meant "automatic", so 0 lags could not be set.
+* The lag setting is used by the Diebold-Mariano tests (and so the verdicts) and the HAC
+  Wald test of Mincer-Zarnowitz; forecasts, losses, ratios and charts do not depend on it.
+* New serial-correlation test for the DM loss differentials: `forecast_tests.serial_corr_test`
+  (Ljung-Box, 10 lags, plus the lag-1 autocorrelation) and `serial_corr_table`;
+  `mean_race.dm_serial_table` (squared and absolute error) and `GARCH_model.dm_serial_table`
+  (QLIKE and squared error) test every DM comparison.
+* `reproduce.py` saves the results in `mean_output/mean_dm_serialcorr_h*.csv` and
+  `garch_output/garch_dm_serialcorr_h*.csv` (and the `_weekly` folders). Full daily window,
+  h = 1: 9 of 18 mean-race and 8 of 10 volatility-race differentials are serially
+  correlated at 5%.
+* The app does not show these results. It runs the same test on the current window and,
+  when someone chooses Manual with 0 lags and at least one differential is serially
+  correlated, opens a pop-up: "Be careful: zero HAC lags", with the number of correlated
+  comparisons and the automatic lag count (for h > 1 it also says that overlapping
+  forecasts are correlated by construction). It appears once per frequency and horizon.
+* No forecast, score or default-setting result changes.
+
 ## Not changed
 * `garch_build.ipynb` (development record) still uses the old QLIKE form and lag rule.
 * No ARIMA-GARCH model and no model confidence set (optional in the brief).
