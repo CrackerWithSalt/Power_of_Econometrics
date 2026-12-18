@@ -12,6 +12,7 @@ calendar and the forecast origins match the OLS race.
 Typical use from the app:
     df   = load_data(file_name)
     sel  = select_orders(df)                         # training sample only
+    ins  = insample_fit(df, sel["orders"])           # estimates + residual diagnostics
     fc   = build_forecast_table(df, sel["orders"])   # slow: refits every day
     fc_w = slice_eval(fc, n_eval)                    # fast: change window length
     board = scoreboard(fc_w, h)
@@ -23,19 +24,22 @@ from typing import Callable, Optional
 
 import numpy as np
 import pandas as pd
+from scipy import stats
+from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
 from statsmodels.tsa.arima.model import ARIMA
 from statsmodels.tsa.stattools import adfuller
 
-from OLS_model import load_data, dm_test, FILE_NAME, TRAIN_END
+from OLS_model import load_data, freq_cfg, out_dir, FILE_NAME, TRAIN_END, FREQ
+from forecast_tests import dm_test, dm_lags
 
 # ============================================================================
 # CONFIG
 # ============================================================================
 OUTPUT_DIR = "arima_output"
-HORIZONS = [1, 5]
+HORIZONS = [1, 5]   # daily default; run_all uses the horizons of its frequency
 PREDICTORS = ["spread_change_bps", "VSTOXX"]  # same as the OLS baseline
 MAX_ORDER = 2  # AR and MA orders tried: 0, 1, 2
-MIN_TRAIN = 500  # smallest estimation sample allowed
+MIN_TRAIN = 500  # smallest estimation sample allowed (daily; weekly: see OLS_model.FREQS)
 # How outside variables are assumed to behave on forecast days 2..h
 # (day 1 uses the real values known at the origin).
 FUTURE_RULE = {"spread_change_bps": "zero", "VSTOXX": "last"}  # "zero" or "last"
@@ -86,7 +90,8 @@ def adf_table(df: pd.DataFrame, train_end: str = TRAIN_END,
 
 
 def select_orders(df: pd.DataFrame, train_end: str = TRAIN_END,
-                  predictors: list = PREDICTORS, max_order: int = MAX_ORDER) -> dict:
+                  predictors: list = PREDICTORS, max_order: int = MAX_ORDER,
+                  min_train: int = MIN_TRAIN) -> dict:
     """Choose (p, q) for ARMA and ARIMAX by BIC on the training sample ONLY.
 
     (0, 0) is excluded from the choice: it is just a constant, which the 'mean'
@@ -95,8 +100,8 @@ def select_orders(df: pd.DataFrame, train_end: str = TRAIN_END,
     data = prepare_data(df, predictors)
     r, _, X_lag = _arrays(data, predictors)
     last_train = data.index.searchsorted(pd.Timestamp(train_end), side="right") - 1
-    if last_train + 1 < MIN_TRAIN:
-        raise ValueError("Training end leaves too few training days.")
+    if last_train + 1 < min_train:
+        raise ValueError("Training end leaves too few training observations.")
     y = r[1:last_train + 1]
     x = X_lag[1:last_train + 1]
 
@@ -120,6 +125,53 @@ def select_orders(df: pd.DataFrame, train_end: str = TRAIN_END,
             "adf": adf_table(df, train_end, predictors)}
 
 
+def insample_fit(df: pd.DataFrame, orders: dict, train_end: str = TRAIN_END,
+                 predictors: list = PREDICTORS) -> dict:
+    """Fit the chosen ARMA and ARIMAX orders on the training sample ONLY and
+    return their estimation output and residual diagnostics (report section 3.2).
+
+    coef:        coefficient, standard error, z and p-value of every parameter
+                 (maximum-likelihood standard errors, which assume constant variance)
+    diagnostics: Ljung-Box(10) on the residuals (autocorrelation left?) and on the
+                 squared residuals, ARCH-LM(5) (volatility clustering?) and
+                 Jarque-Bera with skewness and kurtosis (normal shocks?), plus
+                 n, log-likelihood, AIC and BIC.
+    Nothing here is used by the forecasts: those re-estimate at every origin.
+    """
+    data = prepare_data(df, predictors)
+    r, _, X_lag = _arrays(data, predictors)
+    last_train = data.index.searchsorted(pd.Timestamp(train_end), side="right") - 1
+    y = r[1:last_train + 1]
+    x = X_lag[1:last_train + 1]
+    names_x = {f"x{i + 1}": p for i, p in enumerate(predictors)}
+
+    coef_rows, diag_rows = [], []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for name in MODEL_NAMES:
+            p, q = orders[name]
+            fit = ARIMA(y, exog=x if name == "arimax" else None,
+                        order=(p, 0, q), trend="c").fit()
+            for par, c, se, z, pv in zip(fit.model.param_names, fit.params, fit.bse,
+                                         fit.tvalues, fit.pvalues):
+                coef_rows.append({"model": name, "order": f"({p},{q})",
+                                  "parameter": names_x.get(par, par),
+                                  "coef": c, "se": se, "z": z, "p_value": pv})
+            e = np.asarray(fit.resid)
+            lb = acorr_ljungbox(e, lags=[10])
+            lb2 = acorr_ljungbox(e ** 2, lags=[10])
+            lm, lm_p, _, _ = het_arch(e, nlags=5)
+            jb, jb_p = stats.jarque_bera(e)
+            diag_rows.append({"model": name, "order": f"({p},{q})", "n": len(y),
+                              "logL": fit.llf, "AIC": fit.aic, "BIC": fit.bic,
+                              "LB10": lb["lb_stat"].iloc[0], "LB10_p": lb["lb_pvalue"].iloc[0],
+                              "LB10_sq": lb2["lb_stat"].iloc[0], "LB10_sq_p": lb2["lb_pvalue"].iloc[0],
+                              "ARCH_LM5": lm, "ARCH_LM5_p": lm_p, "JB": jb, "JB_p": jb_p,
+                              "skew": stats.skew(e), "kurtosis": stats.kurtosis(e, fisher=False)})
+    return {"coef": pd.DataFrame(coef_rows),
+            "diagnostics": pd.DataFrame(diag_rows).set_index("model")}
+
+
 # ============================================================================
 # STEP 2: EXPANDING-WINDOW FORECASTS
 # ============================================================================
@@ -139,7 +191,8 @@ def _future_exog(x_now: np.ndarray, predictors: list, max_h: int) -> np.ndarray:
 
 def arima_forecasts(df: pd.DataFrame, orders: dict, train_end: str = TRAIN_END,
                     horizons: list = HORIZONS, predictors: list = PREDICTORS,
-                    progress: Optional[Callable[[int, int], None]] = None) -> pd.DataFrame:
+                    progress: Optional[Callable[[int, int], None]] = None,
+                    min_train: int = MIN_TRAIN) -> pd.DataFrame:
     """Re-estimate ARMA and ARIMAX at every origin T (expanding window) and
     forecast the cumulative return over T+1..T+h for each h in `horizons`.
 
@@ -155,8 +208,8 @@ def arima_forecasts(df: pd.DataFrame, orders: dict, train_end: str = TRAIN_END,
     max_h = max(horizons)
 
     first = dates.searchsorted(pd.Timestamp(train_end), side="right") - 1
-    if first + 1 < MIN_TRAIN or first >= len(data) - 1:
-        raise ValueError("Training end leaves too few training or evaluation days.")
+    if first + 1 < min_train or first >= len(data) - 1:
+        raise ValueError("Training end leaves too few training or evaluation observations.")
     total = len(data) - 1 - first
 
     prev = {}  # last day's parameters: only a faster starting point
@@ -195,14 +248,15 @@ def arima_forecasts(df: pd.DataFrame, orders: dict, train_end: str = TRAIN_END,
 def build_forecast_table(df: pd.DataFrame, orders: dict, train_end: str = TRAIN_END,
                          horizons: list = HORIZONS, predictors: list = PREDICTORS,
                          cache_path: Optional[str] = None,
-                         progress: Optional[Callable[[int, int], None]] = None) -> pd.DataFrame:
+                         progress: Optional[Callable[[int, int], None]] = None,
+                         min_train: int = MIN_TRAIN) -> pd.DataFrame:
     """Forecast table, read from `cache_path` if it exists (the daily refits take
     minutes), otherwise computed and saved there."""
     if cache_path and os.path.exists(cache_path):
         fc = pd.read_csv(cache_path, index_col="origin", parse_dates=["origin", "date"])
         if all(f"{m}_h{h}" in fc.columns for m in MODEL_NAMES + BENCHMARKS for h in horizons):
             return fc
-    fc = arima_forecasts(df, orders, train_end, horizons, predictors, progress)
+    fc = arima_forecasts(df, orders, train_end, horizons, predictors, progress, min_train)
     if cache_path:
         os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
         fc.to_csv(cache_path)
@@ -215,7 +269,7 @@ def slice_eval(fc: pd.DataFrame, n_eval: int) -> pd.DataFrame:
     so a shorter evaluation window is just the last rows of the table."""
     n_eval = int(n_eval)
     if n_eval < 1 or n_eval > len(fc):
-        raise ValueError(f"Evaluation window must be between 1 and {len(fc)} days.")
+        raise ValueError(f"Evaluation window must be between 1 and {len(fc)} forecasts.")
     return fc.iloc[-n_eval:]
 
 
@@ -251,17 +305,18 @@ def scoreboard(fc: pd.DataFrame, h: int) -> pd.DataFrame:
 
 def dm_table(fc: pd.DataFrame, h: int, lags: Optional[int] = None) -> pd.DataFrame:
     """Diebold-Mariano tests (positive = the model beats the one in 'vs').
-    Pairs: each model vs each benchmark, and ARIMAX vs ARMA."""
+    Pairs: each model vs each benchmark, and ARIMAX vs ARMA.
+    lags=None uses forecast_tests.dm_lags (Newey-West rule, at least h - 1)."""
     d = _usable(fc, h)
     a = d[f"actual_h{h}"]
     if lags is None:
-        lags = max(h - 1, 0)
+        lags = dm_lags(len(d), h)
     pairs = [(m, b) for m in MODEL_NAMES for b in BENCHMARKS] + [("arimax", "arma")]
     rows = []
     for m, b in pairs:
         e_m, e_b = a - d[f"{m}_h{h}"], a - d[f"{b}_h{h}"]
-        dm_se, p_se = dm_test((e_b ** 2).values, (e_m ** 2).values, lags)
-        dm_ae, p_ae = dm_test(e_b.abs().values, e_m.abs().values, lags)
+        dm_se, p_se = dm_test((e_b ** 2).values, (e_m ** 2).values, lags, h)
+        dm_ae, p_ae = dm_test(e_b.abs().values, e_m.abs().values, lags, h)
         rows.append({"model": m, "vs": b, "lags": lags,
                      "DM_SE": dm_se, "p_SE": p_se, "DM_AE": dm_ae, "p_AE": p_ae})
     return pd.DataFrame(rows)
@@ -270,38 +325,51 @@ def dm_table(fc: pd.DataFrame, h: int, lags: Optional[int] = None) -> pd.DataFra
 # ============================================================================
 # MAIN
 # ============================================================================
-def run_all(file_name: str = FILE_NAME, train_end: str = TRAIN_END) -> pd.DataFrame:
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    df = load_data(file_name)
+def run_all(file_name: str = FILE_NAME, train_end: str = TRAIN_END,
+            freq: str = FREQ) -> pd.DataFrame:
+    cfg = freq_cfg(freq)
+    output_dir = out_dir(OUTPUT_DIR, freq)
+    os.makedirs(output_dir, exist_ok=True)
+    df = load_data(file_name, freq=freq)
     data = prepare_data(df)
     n_test = len(data) - 1 - (data.index.searchsorted(pd.Timestamp(train_end), side="right") - 1)
-    print(f"Data: {len(data)} days, {data.index.min().date()} to {data.index.max().date()}")
-    print(f"Test period: {n_test} days = {100 * n_test / len(data):.1f}% of the data")
+    print(f"Data ({freq}): {len(data)} {cfg['units']}, "
+          f"{data.index.min().date()} to {data.index.max().date()}")
+    print(f"Test period: {n_test} {cfg['units']} = {100 * n_test / len(data):.1f}% of the data")
 
-    sel = select_orders(df, train_end)
+    sel = select_orders(df, train_end, min_train=cfg["min_train"])
     print("\nADF p-values (training data):")
     print(sel["adf"].round(4).to_string())
     print("\nBest 3 by BIC for each model type:")
     print(sel["bic_table"].sort_values("BIC").groupby("model").head(3)
           .sort_values(["model", "BIC"]).round(2).to_string(index=False))
     print("Chosen orders (p, q):", sel["orders"])
-    sel["bic_table"].to_csv(os.path.join(OUTPUT_DIR, "arima_bic.csv"), index=False)
+    sel["bic_table"].to_csv(os.path.join(output_dir, "arima_bic.csv"), index=False)
 
-    print(f"\nRe-fitting 2 models on {n_test} days (takes a few minutes)...")
+    ins = insample_fit(df, sel["orders"], train_end)
+    print("\nChosen orders, training-sample estimates:")
+    print(ins["coef"].round(4).to_string(index=False))
+    print("\nResidual diagnostics (p below 0.05 = problem detected):")
+    print(ins["diagnostics"][["order", "LB10_p", "LB10_sq_p", "ARCH_LM5_p", "JB_p",
+                              "skew", "kurtosis"]].to_string(float_format=lambda v: f"{v:.3g}"))
+    ins["coef"].to_csv(os.path.join(output_dir, "arima_insample.csv"), index=False)
+    ins["diagnostics"].to_csv(os.path.join(output_dir, "arima_diagnostics.csv"))
+
+    print(f"\nRe-fitting 2 models on {n_test} {cfg['units']} (takes a few minutes)...")
     fc = build_forecast_table(
-        df, sel["orders"], train_end,
+        df, sel["orders"], train_end, horizons=cfg["horizons"], min_train=cfg["min_train"],
         progress=lambda i, n: print(f"  {i} / {n}", flush=True) if i % 100 == 0 else None)
-    fc.to_csv(os.path.join(OUTPUT_DIR, "arima_forecasts.csv"))
+    fc.to_csv(os.path.join(output_dir, "arima_forecasts.csv"))
 
-    for h in HORIZONS:
+    for h in cfg["horizons"]:
         board, dm = scoreboard(fc, h), dm_table(fc, h)
         print(f"\n=== h = {h}, {len(_usable(fc, h))} forecasts "
               "(ratio above 1 = the model LOSES to the benchmark) ===")
         print(board.round(4).to_string())
         print(dm.round(4).to_string(index=False))
-        board.to_csv(os.path.join(OUTPUT_DIR, f"arima_scoreboard_h{h}.csv"))
-        dm.to_csv(os.path.join(OUTPUT_DIR, f"arima_dm_h{h}.csv"), index=False)
-    print(f"\nSaved forecasts, scoreboards and DM tables to ./{OUTPUT_DIR}/")
+        board.to_csv(os.path.join(output_dir, f"arima_scoreboard_h{h}.csv"))
+        dm.to_csv(os.path.join(output_dir, f"arima_dm_h{h}.csv"), index=False)
+    print(f"\nSaved forecasts, scoreboards and DM tables to ./{output_dir}/")
     return fc
 
 
